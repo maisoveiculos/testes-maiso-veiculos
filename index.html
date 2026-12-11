@@ -1081,55 +1081,64 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbxQxrxbxBxOBz1Ah8f0sCWI
 const IMG_MAX_WIDTH = 1200;
 const IMG_QUALITY = 0.85;
 
-/* ===== API / UPLOAD RÁPIDO ===== */
-const API_URL = 'COLE_AQUI_A_MESMA_URL_/exec_QUE_VOCE_JA_USA';
-const IMG_MAX = 1280, IMG_Q = 0.8, UPLOAD_PARALLEL = 4;
-
-async function api(payload, isGet) {
-    try {
-        const res = isGet
-            ? await fetch(`${API_URL}?${new URLSearchParams(payload)}`)
-            : await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                body: JSON.stringify({ ...payload, token: currentUser.token }) });
-        const j = await res.json();
-        if (j.auth) { logout(); alert(j.message); }
-        return j;
-    } catch (e) { console.error(e); return { success: false, message: e.message }; }
+/* ===== API CLIENT ===== */
+async function apiGet(params) {
+    const qs = new URLSearchParams(params).toString();
+    const res = await fetch(`${API_URL}?${qs}`);
+    return res.json();
 }
-const apiGet = p => api(p, true);
-const apiPost = api, apiPostSafe = api;
-
-const prepared = new WeakMap();           // comprime já na seleção da foto (em paralelo)
-function prepare(file) {
-    if (!prepared.has(file)) prepared.set(file, compressImage(file));
-    return prepared.get(file);
+async function apiPost(payload) {
+    const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+    });
+    return res.json();
 }
-async function compressImage(file) {
-    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const r = Math.min(1, IMG_MAX / bmp.width), c = document.createElement('canvas');
-    c.width = Math.round(bmp.width * r); c.height = Math.round(bmp.height * r);
-    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
-    x.drawImage(bmp, 0, 0, c.width, c.height); bmp.close();
-    const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', IMG_Q));
-    return new Promise((ok, err) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = err; f.readAsDataURL(blob); });
+async function apiPostSafe(payload, fallbackMsg) {
+    try { return await apiPost(payload); }
+    catch (e) { console.error(fallbackMsg || 'Erro na API:', e); return { success: false, message: e.message }; }
+}
+
+/* ===== IMAGE COMPRESSION ===== */
+function compressImage(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = e => {
+            const img = new Image();
+            img.onload = () => {
+                try {
+                    let w = img.width, h = img.height;
+                    if (w > IMG_MAX_WIDTH) { const r = IMG_MAX_WIDTH / w; w = IMG_MAX_WIDTH; h = Math.round(h * r); }
+                    const canvas = document.createElement('canvas');
+                    canvas.width = w; canvas.height = h;
+                    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+                    resolve(canvas.toDataURL('image/jpeg', IMG_QUALITY));
+                } catch (err) { reject(err); }
+            };
+            img.onerror = reject;
+            img.src = e.target.result;
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+    });
 }
 async function uploadImage(file) {
-    const base64 = await prepare(file), filename = (file.name || 'foto').replace(/\.\w+$/, '') + '.jpg';
-    for (let i = 0; i < 2; i++) {         // 1 nova tentativa automática
-        const r = await apiPost({ action: 'uploadImage', base64, filename });
-        if (r.success) return r.url;
-        if (r.auth || i) throw new Error(r.message || 'Falha no upload');
-    }
+    const dataUrl = await compressImage(file);
+    const result = await apiPost({ action: 'uploadImage', base64: dataUrl, filename: file.name || 'imagem.jpg' });
+    if (!result.success) throw new Error(result.message || 'Falha no upload');
+    return result.url;
 }
-async function uploadMultipleImages(files, onProgress) {   // 4 envios simultâneos
-    const urls = new Array(files.length); let next = 0, done = 0;
-    await Promise.all(Array.from({ length: Math.min(UPLOAD_PARALLEL, files.length) }, async () => {
-        while (next < files.length) { const i = next++; urls[i] = await uploadImage(files[i]); onProgress && onProgress(++done, files.length); }
-    }));
+async function uploadMultipleImages(files) {
+    const urls = [];
+    for (const f of files) urls.push(await uploadImage(f));
     return urls;
 }
-function extractDriveId(u) { const m = String(u || '').match(/[?&]id=([\w-]+)|\/d\/([\w-]+)/); return m ? (m[1] || m[2]) : null; }
-const sized = (u, w) => String(u).replace(/=w\d+$/, '=w' + w);   // miniaturas menores = site mais rápido
+function extractDriveId(url) {
+    if (!url) return null;
+    const m = String(url).match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    return m ? m[1] : null;
+}
 
 /* ===== STATE ===== */
 let currentUser = { name: 'Visitante', type: 'guest' };
@@ -1199,7 +1208,9 @@ const filterBtns = document.querySelectorAll('.filter-btn');
 
 /* ===== INIT ===== */
 document.addEventListener('DOMContentLoaded', () => {
-    loadAll();
+    loadVehicles();
+    loadTestimonials();
+    loadSiteContent();
     setupEventListeners();
     checkSavedUser();
     setupLightboxListeners();
@@ -1445,21 +1456,13 @@ function handleSwipe() {
 }
 
 /* ===== SITE CONTENT ===== */
-function applyData(d) {
-    vehicles = d.vehicles || []; testimonials = d.testimonials || []; siteContent = d.content || {};
-    updateSiteContent(); renderTestimonials(); renderMotoList(); renderTestimonialList();
+async function loadSiteContent() {
+    try {
+        const res = await apiGet({ action: 'getSiteContent' });
+        if (res.success) { siteContent = res.content || {}; updateSiteContent(); }
+    } catch (err) { console.error('Erro ao carregar conteúdo do site:', err); }
 }
-let lastSnapshot = '';
-async function loadAll() {
-    try { lastSnapshot = localStorage.getItem('maiso_cache') || ''; if (lastSnapshot) applyData(JSON.parse(lastSnapshot)); } catch (e) {}
-    const r = await apiGet({ action: 'getAll' });
-    if (!r.success) return;
-    const snap = JSON.stringify(r);
-    if (snap === lastSnapshot) return;
-    try { localStorage.setItem('maiso_cache', snap); } catch (e) {}
-    lastSnapshot = snap; applyData(r);
-}
-const loadVehicles = loadAll, loadTestimonials = loadAll;
+function setText(id, value) { const el = document.getElementById(id); if (el && value) el.textContent = value; }
 
 function updateSiteContent() {
     setText('userName', siteContent.userName);
@@ -1730,21 +1733,16 @@ function logout() {
 }
 
 /* ===== VEHICLES ===== */
-function applyData(d) {
-    vehicles = d.vehicles || []; testimonials = d.testimonials || []; siteContent = d.content || {};
-    updateSiteContent(); renderTestimonials(); renderMotoList(); renderTestimonialList();
+async function loadVehicles() {
+    try {
+        const res = await apiGet({ action: 'getVehicles' });
+        if (res.success) {
+            vehicles = res.vehicles || [];
+            renderVehicles();
+            renderMotoList();
+        }
+    } catch (err) { console.error('Erro ao carregar veículos:', err); }
 }
-let lastSnapshot = '';
-async function loadAll() {
-    try { lastSnapshot = localStorage.getItem('maiso_cache') || ''; if (lastSnapshot) applyData(JSON.parse(lastSnapshot)); } catch (e) {}
-    const r = await apiGet({ action: 'getAll' });
-    if (!r.success) return;
-    const snap = JSON.stringify(r);
-    if (snap === lastSnapshot) return;
-    try { localStorage.setItem('maiso_cache', snap); } catch (e) {}
-    lastSnapshot = snap; applyData(r);
-}
-const loadVehicles = loadAll, loadTestimonials = loadAll;
 
 function renderVehicles() {
     els.vehiclesGrid.innerHTML = '';
@@ -1837,21 +1835,16 @@ function stopFeaturedAutoplay() {
 }
 
 /* ===== TESTIMONIALS ===== */
-function applyData(d) {
-    vehicles = d.vehicles || []; testimonials = d.testimonials || []; siteContent = d.content || {};
-    updateSiteContent(); renderTestimonials(); renderMotoList(); renderTestimonialList();
+async function loadTestimonials() {
+    try {
+        const res = await apiGet({ action: 'getTestimonials' });
+        if (res.success) {
+            testimonials = res.testimonials || [];
+            renderTestimonials();
+            renderTestimonialList();
+        }
+    } catch (err) { console.error('Erro ao carregar depoimentos:', err); }
 }
-let lastSnapshot = '';
-async function loadAll() {
-    try { lastSnapshot = localStorage.getItem('maiso_cache') || ''; if (lastSnapshot) applyData(JSON.parse(lastSnapshot)); } catch (e) {}
-    const r = await apiGet({ action: 'getAll' });
-    if (!r.success) return;
-    const snap = JSON.stringify(r);
-    if (snap === lastSnapshot) return;
-    try { localStorage.setItem('maiso_cache', snap); } catch (e) {}
-    lastSnapshot = snap; applyData(r);
-}
-const loadVehicles = loadAll, loadTestimonials = loadAll;
 
 function renderTestimonials() {
     stopTestimonialsAutoplay();
